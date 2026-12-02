@@ -1,4 +1,4 @@
-/** Workers 版 token 签发 */
+/** Workers 版 token 签发（长期有效与时长元数据已同步上游 2.44.30，Workers 专属改动保留） */
 import { ENV } from '@/vendor/open-api';
 import { TOKENS_KEY, SUBS_KEY, FILES_KEY, COLLECTIONS_KEY } from '@/constants';
 import { failed, success } from '@/restful/response';
@@ -159,7 +159,84 @@ function resolveDurationExpiration(options = {}, { required = false } = {}) {
 
     return {
         rawExpiresIn,
+        expiresIn,
         exp: Date.now() + expiresIn,
+    };
+}
+
+const DURATION_INPUT_UNIT_MS = {
+    day: 24 * 60 * 60 * 1000,
+    month: 30 * 24 * 60 * 60 * 1000,
+    season: 90 * 24 * 60 * 60 * 1000,
+    year: 365 * 24 * 60 * 60 * 1000,
+};
+
+// 长期有效: 不设置 exp, 直到分享被删除前始终有效
+const LIFETIME_DURATION_UNIT = 'lifetime';
+
+function isLifetimeDuration(options = {}) {
+    const rawExpiresUnit = options?.expiresUnit;
+    return (
+        typeof rawExpiresUnit === 'string' &&
+        rawExpiresUnit.trim() === LIFETIME_DURATION_UNIT
+    );
+}
+
+function resolveLifetimeDuration(options = {}) {
+    const rawExpiresIn = options?.expiresIn;
+    if (rawExpiresIn != null && rawExpiresIn !== '') {
+        throw new RequestInvalidError(
+            'INVALID_DURATION_INPUT',
+            `expiresIn option is not allowed for lifetime duration: ${rawExpiresIn}`,
+        );
+    }
+    return {
+        expiresUnit: LIFETIME_DURATION_UNIT,
+    };
+}
+
+function resolveDurationInput(options = {}, durationExpiration) {
+    const rawExpiresValue = options?.expiresValue;
+    const rawExpiresUnit = options?.expiresUnit;
+    const hasExpiresValue = rawExpiresValue != null && rawExpiresValue !== '';
+    const hasExpiresUnit = rawExpiresUnit != null && rawExpiresUnit !== '';
+    if (!hasExpiresValue && !hasExpiresUnit) {
+        return null;
+    }
+
+    const expiresValue = Number(rawExpiresValue);
+    if (!Number.isFinite(expiresValue) || expiresValue <= 0) {
+        throw new RequestInvalidError(
+            'INVALID_EXPIRES_VALUE',
+            `Invalid expiresValue option: ${rawExpiresValue}`,
+        );
+    }
+
+    const expiresUnit =
+        typeof rawExpiresUnit === 'string' ? rawExpiresUnit.trim() : '';
+    if (!['day', 'month', 'season', 'year'].includes(expiresUnit)) {
+        throw new RequestInvalidError(
+            'INVALID_EXPIRES_UNIT',
+            `Invalid expiresUnit option: ${rawExpiresUnit}`,
+        );
+    }
+
+    const normalizedExpiresValue = Number(expiresValue.toFixed(2));
+    const expectedExpiresIn =
+        normalizedExpiresValue * DURATION_INPUT_UNIT_MS[expiresUnit];
+    if (
+        durationExpiration &&
+        Math.abs(durationExpiration.expiresIn - expectedExpiresIn) > 1
+    ) {
+        throw new RequestInvalidError(
+            'INVALID_DURATION_INPUT',
+            `expiresValue/expiresUnit do not match expiresIn option: ${rawExpiresValue}${expiresUnit} != ${options?.expiresIn}`,
+        );
+    }
+
+    return {
+        expiresValue: String(normalizedExpiresValue),
+        expiresUnit,
     };
 }
 
@@ -265,16 +342,23 @@ function createTokenItem(payload, options = {}) {
         normalizeExpirationMode(options?.mode) ??
         inferLegacyExpirationMode(options);
     let durationExpiration = null;
+    let durationInput = null;
+    let lifetimeDuration = null;
     let exp;
     let countExpiration = null;
     if (expirationMode === 'datetime') {
         exp = resolveExactExpiration(options);
     } else if (expirationMode === 'count') {
         countExpiration = resolveCountExpiration(options);
+    } else if (expirationMode === 'duration' && isLifetimeDuration(options)) {
+        lifetimeDuration = resolveLifetimeDuration(options);
     } else {
         durationExpiration = resolveDurationExpiration(options, {
             required: expirationMode === 'duration',
         });
+        if (durationExpiration) {
+            durationInput = resolveDurationInput(options, durationExpiration);
+        }
         exp = durationExpiration?.exp;
     }
 
@@ -296,13 +380,15 @@ function createTokenItem(payload, options = {}) {
             ? 'datetime'
             : expirationMode === 'count'
               ? 'count'
-            : durationExpiration
+            : durationExpiration || lifetimeDuration
               ? 'duration'
               : undefined;
     const safePayload = { ...payload };
     delete safePayload.mode;
     delete safePayload.exp;
     delete safePayload.expiresIn;
+    delete safePayload.expiresValue;
+    delete safePayload.expiresUnit;
     delete safePayload.count;
     delete safePayload.usedCount;
     normalizeAgePublicKeyConfig(safePayload);
@@ -318,9 +404,12 @@ function createTokenItem(payload, options = {}) {
                     count: countExpiration.count,
                     usedCount: countExpiration.usedCount,
                 }
-            : durationExpiration
+            : lifetimeDuration
+              ? { ...lifetimeDuration }
+              : durationExpiration
               ? {
                     expiresIn: durationExpiration.rawExpiresIn,
+                    ...(durationInput || {}),
                     exp,
                 }
               : {}),
